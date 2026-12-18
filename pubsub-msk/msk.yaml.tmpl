@@ -16,15 +16,28 @@ groups:
           runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#msk-under-replicated-partitions"
           priority: P1
       - alert: MSKOfflinePartitions
-        expr: sum by (job) (kafka_controller_KafkaController_Value{name="OfflinePartitionsCount", job=~"msk.*"}) > 0
+        # The controller's OfflinePartitionsCount is not exposed to open monitoring under KRaft,
+        # so count partitions that have no leader from kafka_exporter instead. A partition
+        # without a leader has no kafka_topic_partition_leader series, hence the "or" fallback
+        # for topics where every partition lost its leader.
+        # https://kafka.apache.org/44/operations/monitoring/ (OfflinePartitionsCount, normal value 0)
+        expr: |
+          sum by (app_kubernetes_io_name, topic) (kafka_topic_partitions{app_kubernetes_io_component="msk-metrics", kubernetes_namespace="pubsub"})
+          -
+          (
+            count by (app_kubernetes_io_name, topic) (kafka_topic_partition_leader{app_kubernetes_io_component="msk-metrics", kubernetes_namespace="pubsub"})
+            or
+            sum by (app_kubernetes_io_name, topic) (kafka_topic_partitions{app_kubernetes_io_component="msk-metrics", kubernetes_namespace="pubsub"}) * 0
+          )
+          > 0
         for: 5m
         labels:
           team: infra
           group: kafka
         annotations:
-          summary: "In MSK instance {{ $labels.job }}, there are {{ $value }} offline partitions. They have no leader"
+          summary: "In MSK instance {{ $labels.app_kubernetes_io_name }}, topic {{ $labels.topic }} has {{ $value }} partitions without a leader"
           dashboard: "https://grafana.$ENVIRONMENT.$PROVIDER.uw.systems/d/rrE2HgHVz/msk-kafka-metrics?orgId=1"
-          runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#msk-offline-partitions"
+          runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#mskofflinepartitions"
           priority: P1
       - alert: MSKUnderMinIsrPartitionCount
         expr: kafka_server_ReplicaManager_Value{name="UnderMinIsrPartitionCount", job=~"msk.*"} > 0
@@ -72,4 +85,47 @@ groups:
           summary: "In MSK cluster {{ $labels.job }}, the instance {{ $labels.instance}} is using more than 60% CPU"
           runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#mskcpu-load"
           dashboard: "https://grafana.$ENVIRONMENT.$PROVIDER.uw.systems/d/rrE2HgHVz/msk-kafka-metrics?orgId=1&refresh=30s&viewPanel=81"
+          priority: P2
+      - alert: MSKOfflineLogDirectory
+        # https://kafka.apache.org/44/operations/monitoring/ (OfflineLogDirectoryCount, normal value 0)
+        expr: kafka_log_LogManager_Value{name="OfflineLogDirectoryCount", job=~"msk.*"} > 0
+        for: 5m
+        labels:
+          team: infra
+          group: kafka
+        annotations:
+          summary: "In MSK cluster {{ $labels.job }}, the broker {{ $labels.instance }} has {{ $value }} offline log directories"
+          dashboard: "https://grafana.$ENVIRONMENT.$PROVIDER.uw.systems/d/rrE2HgHVz/msk-kafka-metrics?orgId=1"
+          runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#mskofflinelogdirectory"
+          priority: P1
+      - alert: MSKBrokerMetadataLag
+        # KRaft broker metric: time since the last applied record from the cluster metadata log.
+        # Normally around 1s, as the controller writes no-op records when idle.
+        # https://kafka.apache.org/44/operations/monitoring/#kraft-broker-monitoring-metrics
+        expr: kafka_server_broker_metadata_metrics_last_applied_record_lag_ms{job=~"msk.*"} > 60000
+        # Restarts during patching show up as single-scrape blips, so wait a few minutes
+        for: 5m
+        labels:
+          team: infra
+          group: kafka
+        annotations:
+          summary: "In MSK cluster {{ $labels.job }}, the broker {{ $labels.instance }} is {{ $value | humanizeDuration }} behind the cluster metadata log"
+          dashboard: "https://grafana.$ENVIRONMENT.$PROVIDER.uw.systems/d/rrE2HgHVz/msk-kafka-metrics?orgId=1"
+          runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#mskbrokermetadatalag"
+          priority: P2
+      - alert: MSKBrokerMetadataErrors
+        # KRaft broker metrics: errors loading the metadata log or applying a new metadata image.
+        # https://kafka.apache.org/44/operations/monitoring/#kraft-broker-monitoring-metrics
+        expr: |
+          sum by (job, instance) (increase(kafka_server_broker_metadata_metrics_metadata_apply_error_count{job=~"msk.*"}[10m]))
+          +
+          sum by (job, instance) (increase(kafka_server_broker_metadata_metrics_metadata_load_error_count{job=~"msk.*"}[10m]))
+          > 0
+        labels:
+          team: infra
+          group: kafka
+        annotations:
+          summary: "In MSK cluster {{ $labels.job }}, the broker {{ $labels.instance }} failed to load or apply cluster metadata"
+          dashboard: "https://grafana.$ENVIRONMENT.$PROVIDER.uw.systems/d/rrE2HgHVz/msk-kafka-metrics?orgId=1"
+          runbook: "https://github.com/utilitywarehouse/documentation/blob/master/infra/operational/msk-ops.md#mskbrokermetadataerrors"
           priority: P2
