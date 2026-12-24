@@ -117,3 +117,179 @@ groups:
         annotations:
           summary: There are too many outstanding compaction blocks, increase compactor's CPU or add more compactors
           runbook: https://github.com/grafana/tempo/blob/v2.10.8/operations/tempo-mixin/runbook.md#tempocompactorstoomanyoutstandingblocks
+
+  # Tempo 3.x components. These stay silent on 2.x.
+  - name: otel-tempo-v3
+    rules:
+      - alert: TempoLiveStoreUnhealthy
+        expr: |
+          max by (kubernetes_cluster) (tempo_ring_members{state="Unhealthy", name="live-store", kubernetes_namespace="otel"}) > 0
+        for: 15m
+        labels:
+          team: infra
+        annotations:
+          summary: "Tempo live-stores have been unhealthy for 15 minutes in {{ $labels.kubernetes_cluster }}"
+          impact: "Searches for recent traces may fail or be incomplete"
+          action: |
+            Check the tempo-live-store pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-live-store`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-live-store --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempolivestoreunhealthy
+      - alert: TempoBackendWorkerUnhealthy
+        expr: |
+          max by (kubernetes_cluster) (tempo_ring_members{state="Unhealthy", name="backend-worker", kubernetes_namespace="otel"}) > 0
+        for: 15m
+        labels:
+          team: infra
+        annotations:
+          summary: "Tempo backend-workers have been unhealthy for 15 minutes in {{ $labels.kubernetes_cluster }}"
+          impact: "Compaction and retention may fall behind"
+          action: |
+            Check the tempo-backend-worker pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-backend-worker`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-backend-worker --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempocompactiontoomanyoutstandingblocks
+      - alert: TempoLiveStorePartitionsUnowned
+        expr: |
+          max by (kubernetes_cluster) (tempo_partition_ring_partitions{name="livestore-partitions", state=~"Active|Inactive", kubernetes_namespace="otel"})
+            >
+          count by (kubernetes_cluster) (count by (kubernetes_cluster, partition) (tempo_live_store_partition_owned{kubernetes_namespace="otel"}))
+        for: 10m
+        labels:
+          team: infra
+        annotations:
+          summary: "Some Tempo live-store partitions have no owner in {{ $labels.kubernetes_cluster }}"
+          impact: "Recent traces in those partitions can't be queried"
+          action: |
+            Check the tempo-live-store pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-live-store`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-live-store --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempolivestorespartitionsunowned
+      - alert: TempoBlockBuilderPartitionsMismatch
+        expr: |
+          max by (kubernetes_cluster) (tempo_partition_ring_partitions{name="livestore-partitions", state=~"Active|Inactive", kubernetes_namespace="otel"})
+            >
+          sum by (kubernetes_cluster) (tempo_block_builder_owned_partitions{kubernetes_namespace="otel"})
+        for: 10m
+        labels:
+          team: infra
+        annotations:
+          summary: "Tempo block-builders own fewer partitions than exist in {{ $labels.kubernetes_cluster }}"
+          impact: "Traces in the unowned partitions aren't written to object storage and are lost once Kafka retention expires"
+          action: |
+            Block-builder replicas must cover all partitions of otel.tempo_ingest.
+            Check the tempo-block-builder pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-block-builder`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-block-builder --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempoblockbuilderspartitionsmismatch
+      - alert: TempoBlockBuilderLagging
+        expr: |
+          max by (kubernetes_cluster, partition) (avg_over_time(tempo_ingest_group_partition_lag_seconds{app="tempo-block-builder", kubernetes_namespace="otel"}[6m])) > 300
+        for: 5m
+        labels:
+          team: infra
+        annotations:
+          summary: "Tempo block-builder is over 5 minutes behind on partition {{ $labels.partition }} in {{ $labels.kubernetes_cluster }}"
+          impact: "Delayed writes to object storage, traces are lost if the lag reaches Kafka retention"
+          action: |
+            Check the tempo-block-builder pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-block-builder`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-block-builder --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempopartitionlag
+      - alert: TempoLiveStoreLagging
+        expr: |
+          min by (kubernetes_cluster, partition) (avg_over_time(tempo_ingest_group_partition_lag_seconds{app="tempo-live-store", kubernetes_namespace="otel"}[6m])) > 300
+        for: 5m
+        labels:
+          team: infra
+        annotations:
+          summary: "All Tempo live-stores for partition {{ $labels.partition }} in {{ $labels.kubernetes_cluster }} are over 5 minutes behind"
+          impact: "Recent traces are missing from searches"
+          action: |
+            Check the tempo-live-store pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-live-store`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-live-store --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempolivestoreallmemberslagging
+      - alert: TempoMetricsGeneratorLagging
+        expr: |
+          max by (kubernetes_cluster, partition) (tempo_ingest_group_partition_lag_seconds{app="tempo-metrics-generator", kubernetes_namespace="otel"}) > 900
+        for: 5m
+        labels:
+          team: infra
+        annotations:
+          summary: "Tempo metrics-generator is over 15 minutes behind on partition {{ $labels.partition }} in {{ $labels.kubernetes_cluster }}"
+          impact: "Span metrics and service graphs are delayed or missing"
+          action: |
+            Check the tempo-metrics-generator pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-metrics-generator`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-metrics-generator --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempopartitionlag
+      - alert: TempoDistributorKafkaProduceFailing
+        expr: |
+          sum by (kubernetes_cluster) (rate(tempo_distributor_produce_failures_total{reason!="cancelled-before-producing", kubernetes_namespace="otel"}[5m]))
+            /
+          sum by (kubernetes_cluster) (rate(tempo_distributor_produce_records_total{kubernetes_namespace="otel"}[5m]))
+            > 0.001
+        for: 5m
+        labels:
+          team: infra
+        annotations:
+          summary: "Tempo distributors are failing to write to Kafka in {{ $labels.kubernetes_cluster }}"
+          impact: "Spans are delayed or lost"
+          action: |
+            Check Kafka health, topic ACLs and the client certificate.
+            Check the tempo-distributor pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-distributor`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-distributor --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempodistributorkafkaproducefailing
+      - alert: TempoLiveStoreCompletionsFailing
+        expr: |
+          sum by (kubernetes_cluster) (increase(tempo_live_store_failed_completions_total{kubernetes_namespace="otel"}[1h])) > 2 and
+          sum by (kubernetes_cluster) (increase(tempo_live_store_failed_completions_total{kubernetes_namespace="otel"}[5m])) > 0
+        for: 5m
+        labels:
+          team: infra
+        annotations:
+          summary: "More than 2 Tempo live-store block completions failed in the past hour in {{ $labels.kubernetes_cluster }}"
+          impact: "Recent traces may be missing from searches"
+          action: |
+            Check for a full or failing volume.
+            Check the tempo-live-store pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-live-store`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-live-store --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempolivestoreunhealthy
+      - alert: TempoBackendJobsFailing
+        expr: |
+          sum by (kubernetes_cluster) (increase(tempo_backend_scheduler_jobs_failed_total{kubernetes_namespace="otel"}[5m]))
+            /
+          sum by (kubernetes_cluster) (increase(tempo_backend_scheduler_jobs_created_total{kubernetes_namespace="otel"}[5m]))
+            > 0.05
+        for: 10m
+        labels:
+          team: infra
+        annotations:
+          summary: "More than 5% of Tempo backend jobs are failing in {{ $labels.kubernetes_cluster }}"
+          impact: "Compaction and retention may fall behind"
+          action: |
+            Check the tempo-backend-worker pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-backend-worker`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-backend-worker --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempobackendschedulerjobsfailureratehigh
+      - alert: TempoBackendTooManyOutstandingBlocks
+        expr: |
+          sum by (kubernetes_cluster) (tempodb_compaction_outstanding_blocks{app="tempo-backend-scheduler", kubernetes_namespace="otel"})
+            /
+          count by (kubernetes_cluster) (tempo_build_info{app="tempo-backend-worker", kubernetes_namespace="otel"})
+            > 100
+        for: 6h
+        labels:
+          team: infra
+        annotations:
+          summary: "Too many outstanding Tempo compaction blocks in {{ $labels.kubernetes_cluster }}"
+          impact: "Queries get slower as the blocklist grows"
+          action: |
+            Give the backend-workers more CPU or add replicas.
+            Check the tempo-backend-worker pods.
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel get pods -l app=tempo-backend-worker`
+            `kubectl --context {{ $labels.kubernetes_cluster }} -n otel logs -l app=tempo-backend-worker --tail=100`
+          runbook: https://github.com/grafana/tempo/blob/v3.1.2/operations/tempo-mixin/runbook.md#tempocompactiontoomanyoutstandingblocks
